@@ -1,0 +1,672 @@
+{
+  "p1": {
+    "title": "Part 1 - Simple filtering on a source IP",
+    "markdown": "See what rules there are (-v is verbose, -n is numeric)\n```\ngw iptables -L -v -n --line-numbers\n```\n\nfilter out traffic from ext1 (100.100.100.1)\n\n```\ngw iptables -A FORWARD -s 100.100.100.1 -j DROP\n```\n\nwe'll use nc to open a server at port 1000 (container int1).  nc (or netcat) allows for arbitrary TCP and UDP connections and listens\n\n```\nint1 nc -l -p 1000 -v -k\n```\n\nwe'll use nc to connect to that server from ext1 this is echoing xxx and piping that to nc which will send that to the server.\n- -N shuts down after EOF from input (meaning it won't continue waiting for more input)\n- -w sets a wait time to 2 seconds\n- -v \n\n```\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 10.10.0.2 1000'\next2 bash -c 'echo \"xxx\" | nc -N -w 2 -v 10.10.0.2 1000'\n```\n\nyou should see ext1 failed, ext2 succeeded\n\nto delete rules, you use a command like this (delete the rule at line number 1 from the FORWARD chain)\n\n```\ngw iptables -D FORWARD 1\n```",
+    "category": "Filtering",
+    "flow": "ext1 → int1; ext2 → int1",
+    "kind": "plain",
+    "note": "DROP source 100.100.100.1, so ext1 fails while ext2 succeeds.",
+    "steps": [
+      [
+        "Sender / TCP SYN",
+        "ext1/ext2 sends a new packet to int1/int2.",
+        "Source and destination tuples are unchanged."
+      ],
+      [
+        "Ethernet ingress",
+        "The relevant bridge delivers the Ethernet frame to gw.",
+        "Frame arrives on gw NIC before iptables hooks."
+      ],
+      [
+        "PREROUTING",
+        "raw / mangle / nat hooks run as applicable.",
+        "No NAT translation in this filtering example."
+      ],
+      [
+        "Route lookup",
+        "gw selects outgoing interface based on destination IP.",
+        "External↔internal forwarding."
+      ],
+      [
+        "FORWARD / filter",
+        "iptables rules are evaluated in order; first terminating match or chain policy decides. ",
+        "DROP source 100.100.100.1, so ext1 fails while ext2 succeeds."
+      ],
+      [
+        "POSTROUTING",
+        "Applicable mangle / nat hooks execute before egress.",
+        "No source change unless NAT configured."
+      ],
+      [
+        "Receiver and reply",
+        "If accepted, packet reaches destination. Reply is a separate traversal in the reverse direction.",
+        "Reply may be blocked by a default DROP policy."
+      ]
+    ]
+  },
+  "p2": {
+    "title": "Part 2 - block all traffic except to port 1000",
+    "markdown": "Now, let's block all traffic except to port 1000 first set the default policy to DROP, then add a rule to accept tcp traffic dest to port 1000\n\n```\ngw iptables -P FORWARD DROP\ngw iptables -A FORWARD -p tcp --dport 1000 -j ACCEPT\n```\n\n\nwe can use watch to continually update the output of iptables -L\n```\ngw watch iptables -L -v -x --line-numbers\n```\n\nNote: this didn't work.  We're blocking the return traffic (from int to ext)\n\nso, let's allow everything from eth2\n```\ngw iptables -A FORWARD -i eth2 -j ACCEPT\n```\n\nor allow 10.10.0.0/16) - let's replace it (-R FORWARD 2 says to replace rule 2 in the FORWARD chain)\n```\ngw iptables -R FORWARD 2 -s 10.10.0.0/16 -j ACCEPT\n```\n\nDelete those two rules\n\n```\ngw  iptables -D FORWARD 1\ngw  iptables -D FORWARD 1\n```",
+    "category": "Filtering",
+    "flow": "ext1 → int1:1000; reply int1 → ext1",
+    "kind": "plain",
+    "note": "Forward request to port 1000 is accepted, but default DROP blocks reply until eth2 or LAN-source ACCEPT is added.",
+    "steps": [
+      [
+        "Sender / TCP SYN",
+        "ext1/ext2 sends a new packet to int1/int2.",
+        "Source and destination tuples are unchanged."
+      ],
+      [
+        "Ethernet ingress",
+        "The relevant bridge delivers the Ethernet frame to gw.",
+        "Frame arrives on gw NIC before iptables hooks."
+      ],
+      [
+        "PREROUTING",
+        "raw / mangle / nat hooks run as applicable.",
+        "No NAT translation in this filtering example."
+      ],
+      [
+        "Route lookup",
+        "gw selects outgoing interface based on destination IP.",
+        "External↔internal forwarding."
+      ],
+      [
+        "FORWARD / filter",
+        "iptables rules are evaluated in order; first terminating match or chain policy decides. ",
+        "Forward request to port 1000 is accepted, but default DROP blocks reply until eth2 or LAN-source ACCEPT is added."
+      ],
+      [
+        "POSTROUTING",
+        "Applicable mangle / nat hooks execute before egress.",
+        "No source change unless NAT configured."
+      ],
+      [
+        "Receiver and reply",
+        "If accepted, packet reaches destination. Reply is a separate traversal in the reverse direction.",
+        "Reply may be blocked by a default DROP policy."
+      ]
+    ]
+  },
+  "p3": {
+    "title": "Part 3 - block everything except connections initiated internally",
+    "markdown": "Now, let's block everything from external, unless it was a connection initiated internally.  We'll use connection tracking. We'll keep the default policy as DROP\n\n```\ngw iptables -A FORWARD -s 10.10.0.0/16 -j ACCEPT\ngw iptables -A FORWARD -d 10.10.0.0/16 -m state --state RELATED,ESTABLISHED -j ACCEPT\n```\n\nAgain, use nc to create connections.  This time, we'll run the server on ext1, and have the client be int1.  So, int1 is initiating a connection internally to an external server, so the gw node will do connection tracking and allow return traffic from ext1 to int1 for that specific connection.\n\n```\next1 nc -l -p 2000 -v -k\nint1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 100.100.100.1 2000'\n```",
+    "category": "Stateful filtering",
+    "flow": "int1 → ext1:2000",
+    "kind": "plain",
+    "note": "LAN-initiated connection allowed; RELATED,ESTABLISHED rule allows matching return packets, unsolicited outside NEW is dropped.",
+    "steps": [
+      [
+        "Sender / TCP SYN",
+        "ext1/ext2 sends a new packet to int1/int2.",
+        "Source and destination tuples are unchanged."
+      ],
+      [
+        "Ethernet ingress",
+        "The relevant bridge delivers the Ethernet frame to gw.",
+        "Frame arrives on gw NIC before iptables hooks."
+      ],
+      [
+        "PREROUTING",
+        "raw / mangle / nat hooks run as applicable.",
+        "No NAT translation in this filtering example."
+      ],
+      [
+        "Route lookup",
+        "gw selects outgoing interface based on destination IP.",
+        "External↔internal forwarding."
+      ],
+      [
+        "FORWARD / filter",
+        "iptables rules are evaluated in order; first terminating match or chain policy decides. ",
+        "LAN-initiated connection allowed; RELATED,ESTABLISHED rule allows matching return packets, unsolicited outside NEW is dropped."
+      ],
+      [
+        "POSTROUTING",
+        "Applicable mangle / nat hooks execute before egress.",
+        "No source change unless NAT configured."
+      ],
+      [
+        "Receiver and reply",
+        "If accepted, packet reaches destination. Reply is a separate traversal in the reverse direction.",
+        "Reply may be blocked by a default DROP policy."
+      ]
+    ]
+  },
+  "p4": {
+    "title": "Part 4 - Network Address Translation (NAT)",
+    "markdown": "Now let's do some NATing.  \n\nNeed to set the default policy back to accept\n```\ngw iptables  -P FORWARD ACCEPT\n```\n\n\nfor ext to int direction, change the destination from 111.111.0.1 to 10.10.0.2 - do that before routing\n\n```\ngw iptables -t nat -A PREROUTING -d 111.111.0.1 -p tcp --dport 1000 -j DNAT --to-destination 10.10.0.2\n```\n\nfor int to ext, the destination will be ext1's ip address so, we want that to get forwarded, but we'll want to change the source to 111.111.0.1 after routing decision has been made\n\n```\ngw iptables -t nat -A POSTROUTING -s 10.10.0.2 -p tcp --sport 1000 -j SNAT --to-source 111.111.0.1\n```\n\nWe'll have the server running internally, again using nc.  So, int1 is running nc\n```\nint1 nc -l -p 1000 -v -k\n```\n\next1 will try to connect to 111.111.0.1 (which gets DNAT to 10.10.0.2)\n```\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 1000'\n```\n\ndelete these entries\n```\ngw iptables -t nat -D PREROUTING 1\ngw iptables -t nat -D POSTROUTING 2\n```\n\n\n# Part 5 - Real-world NAT practice (the 3 NAT use cases from the slides)\n\nPart 4 showed one DNAT and one SNAT rule. The exercises below practice each of the three use cases from the slides with more realistic scenarios. They reuse the same topology (`2ext2int-mod3.clab.yml`) - no changes needed.\n\n| Slide use case | iptables building block | Chain (table `nat`) | Typical real-world use |\n|---|---|---|---|\n| 1. Static mapping (internal <-> external) | `DNAT` + `SNAT` (one public IP per private host) | PREROUTING + POSTROUTING | Servers that each own a public and a private IP (1:1 NAT) |\n| 2. Dynamic mapping, single external IP | `MASQUERADE` / `SNAT --to-source IP:port-range` | POSTROUTING | Home/office router sharing one public IP among many devices |\n| 3. Port forwarding | `DNAT` with `-p tcp --dport` | PREROUTING (+ POSTROUTING for hairpin) | Publishing a game/web/SSH server that lives on a private IP |\n\nAddresses used (from the topology): gw is `111.111.0.1` (WAN, `eth1`) and `10.10.0.1` (LAN, `eth2`); ext1 `100.100.100.1`; ext2 `101.101.101.1`; int1 `10.10.0.2`; int2 `10.10.0.3`.\n\nTwo things to remember when reading the rules:\n- The `nat` table is only consulted for the first packet of a connection (state NEW). The kernel remembers the translation in the connection-tracking (conntrack) table and automatically applies the reverse translation to reply packets. So you only write rules for the direction that starts the connection.\n- `DNAT` happens in PREROUTING, i.e. before the routing decision, so the FORWARD chain already sees the translated (private) destination. `SNAT`/`MASQUERADE` happen in POSTROUTING, after the routing decision, so FORWARD still sees the private source.",
+    "category": "NAT fundamentals",
+    "flow": "ext1 → 111.111.0.1:1000 → int1:1000",
+    "kind": "dnat",
+    "note": "README shows DNAT plus explicit SNAT example; conntrack alone reverses DNAT replies.",
+    "steps": [
+      [
+        "Source sends",
+        "ext1/ext2 initiates a connection toward the published public IP and port.",
+        "Original destination is public."
+      ],
+      [
+        "External Ethernet / br-ext",
+        "Frame is delivered to gw eth1 over the external Layer-2 bridge.",
+        "Destination MAC = gateway WAN MAC."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "nat PREROUTING changes the destination IP and possibly TCP destination port.",
+        "Routing has not happened yet."
+      ],
+      [
+        "Routing decision",
+        "gw looks up the translated private destination and chooses eth2.",
+        "10.10.0.0/24 dev eth2"
+      ],
+      [
+        "FORWARD / filter",
+        "filter FORWARD checks the translated destination and may ACCEPT or DROP.",
+        "DROP stops the path here."
+      ],
+      [
+        "POSTROUTING",
+        "An applicable SNAT/MASQUERADE may modify the source; ordinary DNAT reply handling does not require an extra SNAT rule.",
+        "Then neighbor lookup and Ethernet egress."
+      ],
+      [
+        "Internal delivery",
+        "Frame traverses br-int and arrives at int1/int2.",
+        "README shows DNAT plus explicit SNAT example; conntrack alone reverses DNAT replies."
+      ],
+      [
+        "Return path / conntrack",
+        "Server reply must pass through gw; conntrack reverses the original NAT mapping.",
+        "External peer sees the public IP/port it contacted."
+      ]
+    ]
+  },
+  "reset": {
+    "title": "Part 5.0 - Reset and sanity checks (run before every exercise)",
+    "markdown": "Start every exercise from a clean gateway (these also remove the rules left over from Parts 1-4):\n\n```\ngw iptables -F\ngw iptables -t nat -F\ngw iptables -P FORWARD ACCEPT\ngw iptables -t nat -L -n -v --line-numbers\n```\n\nCheck IP forwarding is on in the gateway (should print `= 1`) and that basic routing works:\n\n```\ngw sysctl net.ipv4.ip_forward\nint1 ping -c 1 100.100.100.1\n```\n\nTo see the translations the kernel is tracking, use one of these (the first needs the `conntrack` tool in the image; the second always works):\n\n```\ngw conntrack -L\ngw cat /proc/net/nf_conntrack\n```\n\nTo see which connections an external host really received (including the source address it saw after NAT):\n\n```\next1 ss -tn\n```\n\n## Use Case 1 - Static mapping (internal to external, 1:1 NAT)\n\nSlide: every server gets a public IP and a private IP. The gateway keeps a fixed table:\n\n| Public IP | Private IP |\n|---|---|\n| 111.111.0.11 | 10.10.0.2 (int1) |\n| 111.111.0.12 | 10.10.0.3 (int2) |",
+    "category": "Setup",
+    "flow": "gateway",
+    "kind": "plain",
+    "note": "Reset clears rules and sets FORWARD ACCEPT; use before independent exercises. It changes firewall state.",
+    "steps": [
+      [
+        "Sender / TCP SYN",
+        "ext1/ext2 sends a new packet to int1/int2.",
+        "Source and destination tuples are unchanged."
+      ],
+      [
+        "Ethernet ingress",
+        "The relevant bridge delivers the Ethernet frame to gw.",
+        "Frame arrives on gw NIC before iptables hooks."
+      ],
+      [
+        "PREROUTING",
+        "raw / mangle / nat hooks run as applicable.",
+        "No NAT translation in this filtering example."
+      ],
+      [
+        "Route lookup",
+        "gw selects outgoing interface based on destination IP.",
+        "External↔internal forwarding."
+      ],
+      [
+        "FORWARD / filter",
+        "iptables rules are evaluated in order; first terminating match or chain policy decides. ",
+        "Reset clears rules and sets FORWARD ACCEPT; use before independent exercises. It changes firewall state."
+      ],
+      [
+        "POSTROUTING",
+        "Applicable mangle / nat hooks execute before egress.",
+        "No source change unless NAT configured."
+      ],
+      [
+        "Receiver and reply",
+        "If accepted, packet reaches destination. Reply is a separate traversal in the reverse direction.",
+        "Reply may be blocked by a default DROP policy."
+      ]
+    ]
+  },
+  "1.1": {
+    "title": "Exercise 1.1 - Publish int1 and int2 on their own public IPs",
+    "markdown": "Scenario: a company has two servers on the LAN. The ISP gave it two extra public addresses, one per server. Outside users must reach each server through \"its\" public IP on any port, and when a server connects out, the Internet must see that server's own public IP (not the gateway's).\n\nExplanation of the rules:\n- Inbound: a packet to `111.111.0.11` gets its destination rewritten to `10.10.0.2` (DNAT, PREROUTING). Because no `-p`/`--dport` is given, the mapping applies to every protocol and port (TCP, UDP, ICMP ...), which is what \"static 1:1 mapping\" means.\n- Outbound: a packet from `10.10.0.2` leaving through the WAN interface gets its source rewritten to `111.111.0.11` (SNAT, POSTROUTING). `-o eth1` keeps LAN-to-LAN traffic untouched.\n- No IP needs to be added to the gateway for `.11` / `.12`: the external hosts send everything for these addresses to the gateway (their default route is via `111.111.0.1`), and DNAT rewrites it before routing.\n\n```\ngw iptables -t nat -A PREROUTING  -d 111.111.0.11 -j DNAT --to-destination 10.10.0.2\ngw iptables -t nat -A PREROUTING  -d 111.111.0.12 -j DNAT --to-destination 10.10.0.3\ngw iptables -t nat -A POSTROUTING -s 10.10.0.2 -o eth1 -j SNAT --to-source 111.111.0.11\ngw iptables -t nat -A POSTROUTING -s 10.10.0.3 -o eth1 -j SNAT --to-source 111.111.0.12\n```\n\nTest inbound (ext to int). Run a listener on each server (one terminal each):\n\n```\nint1 nc -l -p 1000 -v -k\nint2 nc -l -p 1000 -v -k\n```\n\nConnect from the outside to the public addresses. Each message must show up on the matching server:\n\n```\next1 bash -c 'echo \"hello int1\" | nc -N -w 2 -v 111.111.0.11 1000'\next2 bash -c 'echo \"hello int2\" | nc -N -w 2 -v 111.111.0.12 1000'\next1 ping -c 1 111.111.0.12\n```\n\nThe ping is answered by int2 (10.10.0.3) even though ext1 only knows `111.111.0.12`: the mapping works for ICMP too.\n\nTest outbound (int to ext). Listen on ext1 and connect from both servers:\n\n```\next1 nc -l -p 2000 -v -k\nint1 bash -c 'echo \"from int1\" | nc -N -w 2 -v 100.100.100.1 2000'\nint2 bash -c 'echo \"from int2\" | nc -N -w 2 -v 100.100.100.1 2000'\n```\n\nThe `nc -v` output on ext1 must report the connections coming from `111.111.0.11` (int1) and `111.111.0.12` (int2), never from `10.10.0.x`. Compare with the packet counters:\n\n```\ngw iptables -t nat -L -n -v --line-numbers\n```\n\nClean up: run the Part 5.0 reset.",
+    "category": "1:1 static NAT",
+    "flow": "ext1/ext2 ↔ int1/int2",
+    "kind": "dnat",
+    "note": "Public 111.111.0.11 ↔ 10.10.0.2; 111.111.0.12 ↔ 10.10.0.3. Outbound SNAT uses matching public IP.",
+    "steps": [
+      [
+        "Source sends",
+        "ext1/ext2 initiates a connection toward the published public IP and port.",
+        "Original destination is public."
+      ],
+      [
+        "External Ethernet / br-ext",
+        "Frame is delivered to gw eth1 over the external Layer-2 bridge.",
+        "Destination MAC = gateway WAN MAC."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "nat PREROUTING changes the destination IP and possibly TCP destination port.",
+        "Routing has not happened yet."
+      ],
+      [
+        "Routing decision",
+        "gw looks up the translated private destination and chooses eth2.",
+        "10.10.0.0/24 dev eth2"
+      ],
+      [
+        "FORWARD / filter",
+        "filter FORWARD checks the translated destination and may ACCEPT or DROP.",
+        "DROP stops the path here."
+      ],
+      [
+        "POSTROUTING",
+        "An applicable SNAT/MASQUERADE may modify the source; ordinary DNAT reply handling does not require an extra SNAT rule.",
+        "Then neighbor lookup and Ethernet egress."
+      ],
+      [
+        "Internal delivery",
+        "Frame traverses br-int and arrives at int1/int2.",
+        "Public 111.111.0.11 ↔ 10.10.0.2; 111.111.0.12 ↔ 10.10.0.3. Outbound SNAT uses matching public IP."
+      ],
+      [
+        "Return path / conntrack",
+        "Server reply must pass through gw; conntrack reverses the original NAT mapping.",
+        "External peer sees the public IP/port it contacted."
+      ]
+    ]
+  },
+  "1.2": {
+    "title": "Exercise 1.2 - Static NAT behind a \"default drop\" firewall",
+    "markdown": "Scenario: same mapping as 1.1, but only the partner network (ext1) may reach the public server `111.111.0.11`, and only on TCP port 1000. ext2 must be blocked. The LAN may still initiate connections outwards. This combines Part 3 (stateful filtering) with static NAT.\n\n```\ngw iptables -P FORWARD DROP\ngw iptables -t nat -A PREROUTING  -d 111.111.0.11 -j DNAT --to-destination 10.10.0.2\ngw iptables -t nat -A POSTROUTING -s 10.10.0.2 -o eth1 -j SNAT --to-source 111.111.0.11\ngw iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\ngw iptables -A FORWARD -i eth2 -j ACCEPT\ngw iptables -A FORWARD -s 100.100.100.1 -d 10.10.0.2 -p tcp --dport 1000 -m conntrack --ctstate DNAT -j ACCEPT\n```\n\nExplanation:\n- The FORWARD chain matches on the already translated destination (`10.10.0.2`), not on `111.111.0.11`, because DNAT ran earlier in PREROUTING.\n- `--ctstate DNAT` only matches packets whose destination was rewritten by a DNAT rule, so nothing can reach `10.10.0.2` directly unless it came through the published mapping.\n- The first rule lets reply traffic back in, `-i eth2` lets the LAN initiate connections.\n\nTest (server on int1, clients from both external hosts):\n\n```\nint1 nc -l -p 1000 -v -k\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.11 1000'     # succeeds\next2 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.11 1000'     # fails (dropped)\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.11 1001'     # fails (wrong port)\nint1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 100.100.100.1 2000'    # works if ext1 listens on 2000\ngw iptables -L FORWARD -n -v --line-numbers\n```\n\nThe FORWARD counters show which rule matched which attempt. Clean up with the Part 5.0 reset.\n\n## Use Case 2 - Dynamic mapping with a single external IP (port translation / PAT)\n\nSlide: many private devices share one public address (`111.111.0.1`). For each new connection the gateway picks a free external TCP port and remembers `external port <-> private IP:port` in the conntrack table. Replies to that port are translated back.",
+    "category": "1:1 NAT + firewall",
+    "flow": "ext1 → 111.111.0.11:1000 → int1",
+    "kind": "dnat",
+    "note": "ext1 TCP/1000 allowed; ext2 and other ports dropped after DNAT. FORWARD sees 10.10.0.2.",
+    "steps": [
+      [
+        "Source sends",
+        "ext1/ext2 initiates a connection toward the published public IP and port.",
+        "Original destination is public."
+      ],
+      [
+        "External Ethernet / br-ext",
+        "Frame is delivered to gw eth1 over the external Layer-2 bridge.",
+        "Destination MAC = gateway WAN MAC."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "nat PREROUTING changes the destination IP and possibly TCP destination port.",
+        "Routing has not happened yet."
+      ],
+      [
+        "Routing decision",
+        "gw looks up the translated private destination and chooses eth2.",
+        "10.10.0.0/24 dev eth2"
+      ],
+      [
+        "FORWARD / filter",
+        "filter FORWARD checks the translated destination and may ACCEPT or DROP.",
+        "DROP stops the path here."
+      ],
+      [
+        "POSTROUTING",
+        "An applicable SNAT/MASQUERADE may modify the source; ordinary DNAT reply handling does not require an extra SNAT rule.",
+        "Then neighbor lookup and Ethernet egress."
+      ],
+      [
+        "Internal delivery",
+        "Frame traverses br-int and arrives at int1/int2.",
+        "ext1 TCP/1000 allowed; ext2 and other ports dropped after DNAT. FORWARD sees 10.10.0.2."
+      ],
+      [
+        "Return path / conntrack",
+        "Server reply must pass through gw; conntrack reverses the original NAT mapping.",
+        "External peer sees the public IP/port it contacted."
+      ]
+    ]
+  },
+  "2.1": {
+    "title": "Exercise 2.1 - Home router: the whole LAN shares the gateway IP",
+    "markdown": "Scenario: every LAN host must reach the outside, nobody outside may initiate connections. This is the typical home gateway.\n\nExplanation: `MASQUERADE` is SNAT where the new source address is simply the current address of the outgoing interface. It is the right choice when the public address can change (DHCP/PPPoE). When the public address is fixed, `SNAT --to-source` is slightly cheaper.\n\n```\ngw iptables -t nat -A POSTROUTING -s 10.10.0.0/24 -o eth1 -j MASQUERADE\n```\n\nTest: one listener on each external host, then connect from both internal hosts:\n\n```\next1 nc -l -p 2000 -v -k\next2 nc -l -p 2000 -v -k\nint1 bash -c 'echo \"from int1\" | nc -N -w 2 -v 100.100.100.1 2000'\nint2 bash -c 'echo \"from int2\" | nc -N -w 2 -v 101.101.101.1 2000'\nint1 ping -c 1 100.100.100.1\n```\n\nBoth external hosts report the connection as coming from `111.111.0.1`. They have no idea that `10.10.0.2` / `10.10.0.3` exist. Look at the tracked connections to see the private address next to the translated one:\n\n```\ngw conntrack -L -p tcp\n```\n\nVerify that nobody outside can start a connection to a LAN host (there is no DNAT rule and `10.10.0.0/24` is not routable from outside):\n\n```\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 10.10.0.2 1000'      # fails\n```",
+    "category": "Dynamic PAT",
+    "flow": "int1/int2 → ext1/ext2",
+    "kind": "snat",
+    "note": "MASQUERADE makes external peers see 111.111.0.1. No unsolicited inbound DNAT mapping is created.",
+    "steps": [
+      [
+        "Source sends",
+        "int1/int2 initiates a connection to ext1/ext2.",
+        "Source IP is private."
+      ],
+      [
+        "br-int → gw eth2",
+        "LAN bridge delivers the frame to the gateway MAC.",
+        "Layer-2 switching."
+      ],
+      [
+        "PREROUTING",
+        "Connection tracking recognizes a new connection; no inbound DNAT rule matches.",
+        "Destination remains external."
+      ],
+      [
+        "Route lookup",
+        "gw selects eth1 based on the external destination IP.",
+        "Route to outside."
+      ],
+      [
+        "FORWARD / filter",
+        "Gateway decides whether outbound traffic is allowed.",
+        "Filter can still drop."
+      ],
+      [
+        "POSTROUTING / SNAT",
+        "MASQUERADE or SNAT changes source IP, and possibly source port.",
+        "Private IP → 111.111.0.1"
+      ],
+      [
+        "br-ext / destination",
+        "ext1/ext2 receives the packet with translated source.",
+        "MASQUERADE makes external peers see 111.111.0.1. No unsolicited inbound DNAT mapping is created."
+      ],
+      [
+        "Reply / conntrack",
+        "Reply to the mapped public tuple is translated back to the original private tuple and forwarded to LAN.",
+        "Mapping belongs to this connection only."
+      ]
+    ]
+  },
+  "2.2": {
+    "title": "Exercise 2.2 - Two hosts, same source port: the gateway must pick another port",
+    "markdown": "Scenario: int1 and int2 both happen to use source port 5000 towards the same server. If the gateway kept port 5000 for both, the two connections would look identical to the server (`111.111.0.1:5000 -> 100.100.100.1:2500`). The gateway has to dynamically select a different TCP port for the second one - exactly what the slide shows.\n\nKeep the MASQUERADE rule from 2.1 (re-add it after a reset if needed). Use a new destination port (2500) so no old conntrack entry interferes. Start the listener, then open two long-lived connections (separate terminals; `-p 5000` forces the client source port, `sleep` keeps the connection open for 60 s):\n\n```\next1 nc -l -p 2500 -k\nint1 bash -c 'sleep 60 | nc -p 5000 100.100.100.1 2500'\nint2 bash -c 'sleep 60 | nc -p 5000 100.100.100.1 2500'\n```\n\nWhile they are open, look at both sides:\n\n```\next1 ss -tn\ngw conntrack -L -p tcp\n```\n\nExpected result: `ext1` sees both connections from `111.111.0.1`, but with two different source ports - the first keeps `5000`, the other one is remapped to another port. In the conntrack output each entry shows the original tuple (`src=10.10.0.x sport=5000`) and the reply tuple, which holds the translated port.",
+    "category": "PAT port collision",
+    "flow": "int1:5000 and int2:5000 → ext1:2500",
+    "kind": "snat",
+    "note": "Concurrent flows cannot share identical translated tuple; kernel remaps one public source port.",
+    "steps": [
+      [
+        "Source sends",
+        "int1/int2 initiates a connection to ext1/ext2.",
+        "Source IP is private."
+      ],
+      [
+        "br-int → gw eth2",
+        "LAN bridge delivers the frame to the gateway MAC.",
+        "Layer-2 switching."
+      ],
+      [
+        "PREROUTING",
+        "Connection tracking recognizes a new connection; no inbound DNAT rule matches.",
+        "Destination remains external."
+      ],
+      [
+        "Route lookup",
+        "gw selects eth1 based on the external destination IP.",
+        "Route to outside."
+      ],
+      [
+        "FORWARD / filter",
+        "Gateway decides whether outbound traffic is allowed.",
+        "Filter can still drop."
+      ],
+      [
+        "POSTROUTING / SNAT",
+        "MASQUERADE or SNAT changes source IP, and possibly source port.",
+        "Private IP → 111.111.0.1"
+      ],
+      [
+        "br-ext / destination",
+        "ext1/ext2 receives the packet with translated source.",
+        "Concurrent flows cannot share identical translated tuple; kernel remaps one public source port."
+      ],
+      [
+        "Reply / conntrack",
+        "Reply to the mapped public tuple is translated back to the original private tuple and forwarded to LAN.",
+        "Mapping belongs to this connection only."
+      ]
+    ]
+  },
+  "2.3": {
+    "title": "Exercise 2.3 - Limit the pool of external ports (and see port exhaustion)",
+    "markdown": "Scenario: the ISP/firewall policy only allows the gateway to use TCP source ports `1000-1004` towards the outside (the slide's \"available: 1000, 1001, ...\" table). That is a pool of just 5 ports, so at most 5 simultaneous connections to the same destination can be translated.\n\n```\ngw iptables -t nat -F POSTROUTING\ngw iptables -t nat -A POSTROUTING -s 10.10.0.0/24 -o eth1 -p tcp -j SNAT --to-source 111.111.0.1:1000-1004\n```\n\nStart a listener on a fresh port and open connections from the LAN (use separate terminals, 3 from int1 and 3 from int2; change the `-p` value so the client ports differ, e.g. 6001..6006):\n\n```\next1 nc -l -p 3000 -k\nint1 bash -c 'sleep 60 | nc -p 6001 -w 5 100.100.100.1 3000'\nint1 bash -c 'sleep 60 | nc -p 6002 -w 5 100.100.100.1 3000'\nint1 bash -c 'sleep 60 | nc -p 6003 -w 5 100.100.100.1 3000'\nint2 bash -c 'sleep 60 | nc -p 6004 -w 5 100.100.100.1 3000'\nint2 bash -c 'sleep 60 | nc -p 6005 -w 5 100.100.100.1 3000'\nint2 bash -c 'sleep 60 | nc -p 6006 -w 5 100.100.100.1 3000'\next1 ss -tn\n```\n\nExpected result: `ext1` only sees source ports from `111.111.0.1:1000-1004` (the exact order within the range is chosen by the kernel and is not necessarily sequential, unlike the slide's table). Only 5 connections can exist at the same time, because the pool is exhausted: the 6th connection cannot get a free port and times out (`nc` exits after the `-w 5` timeout). Real gateways avoid this by using a large port range (the default for MASQUERADE) and by expiring idle entries.\n\nClean up: run the Part 5.0 reset.\n\n## Use Case 3 - Port forwarding (publish a service that lives on a private IP)\n\nSlide: a Minecraft server runs on a private IP, the world connects to `123.11.11.11:25565` and the gateway forwards to `10.0.1.1:25565`. In our lab the public address is `111.111.0.1` and the private servers are int1/int2.\n\nExplanation: unlike Use Case 1 (a whole IP is mapped), here only a specific (public IP, public port) pair is mapped to a (private IP, private port). The rule matches on `-p tcp --dport`, so the gateway keeps all its other ports for itself.",
+    "category": "PAT port exhaustion",
+    "flow": "int1/int2 → ext1:3000",
+    "kind": "snat",
+    "note": "SNAT source port pool 1000-1004 has five slots for the same destination tuple; sixth concurrent connection cannot obtain a free translation.",
+    "steps": [
+      [
+        "Source sends",
+        "int1/int2 initiates a connection to ext1/ext2.",
+        "Source IP is private."
+      ],
+      [
+        "br-int → gw eth2",
+        "LAN bridge delivers the frame to the gateway MAC.",
+        "Layer-2 switching."
+      ],
+      [
+        "PREROUTING",
+        "Connection tracking recognizes a new connection; no inbound DNAT rule matches.",
+        "Destination remains external."
+      ],
+      [
+        "Route lookup",
+        "gw selects eth1 based on the external destination IP.",
+        "Route to outside."
+      ],
+      [
+        "FORWARD / filter",
+        "Gateway decides whether outbound traffic is allowed.",
+        "Filter can still drop."
+      ],
+      [
+        "POSTROUTING / SNAT",
+        "MASQUERADE or SNAT changes source IP, and possibly source port.",
+        "Private IP → 111.111.0.1"
+      ],
+      [
+        "br-ext / destination",
+        "ext1/ext2 receives the packet with translated source.",
+        "SNAT source port pool 1000-1004 has five slots for the same destination tuple; sixth concurrent connection cannot obtain a free translation."
+      ],
+      [
+        "Reply / conntrack",
+        "Reply to the mapped public tuple is translated back to the original private tuple and forwarded to LAN.",
+        "Mapping belongs to this connection only."
+      ]
+    ]
+  },
+  "3.1": {
+    "title": "Exercise 3.1 - Game server: same port outside and inside",
+    "markdown": "Scenario: int1 runs a game server on TCP 25565 and players on the Internet connect to the gateway's public address.\n\n```\ngw iptables -t nat -A PREROUTING -d 111.111.0.1 -p tcp --dport 25565 -j DNAT --to-destination 10.10.0.2:25565\ngw iptables -t nat -A POSTROUTING -s 10.10.0.0/24 -o eth1 -j MASQUERADE\n```\n\n(The second rule is only needed so that int1 can also initiate connections to the Internet; replies to the forwarded connection do not need it.)\n\n```\nint1 nc -l -p 25565 -v -k\next1 bash -c 'echo \"player1\" | nc -N -w 2 -v 111.111.0.1 25565'\next2 bash -c 'echo \"player2\" | nc -N -w 2 -v 111.111.0.1 25565'\n```\n\nThe server on int1 reports connections coming from the players' real addresses (`100.100.100.1`, `101.101.101.1`): port forwarding changes only the destination, the source address is preserved. Any other port on `111.111.0.1` is not forwarded:\n\n```\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 25566'    # fails (refused by gw itself)\n```",
+    "category": "Port forwarding",
+    "flow": "ext1/ext2 → 111.111.0.1:25565 → int1:25565",
+    "kind": "dnat",
+    "note": "Destination-only DNAT preserves client source; reverse DNAT is automatic.",
+    "steps": [
+      [
+        "Source sends",
+        "ext1/ext2 initiates a connection toward the published public IP and port.",
+        "Original destination is public."
+      ],
+      [
+        "External Ethernet / br-ext",
+        "Frame is delivered to gw eth1 over the external Layer-2 bridge.",
+        "Destination MAC = gateway WAN MAC."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "nat PREROUTING changes the destination IP and possibly TCP destination port.",
+        "Routing has not happened yet."
+      ],
+      [
+        "Routing decision",
+        "gw looks up the translated private destination and chooses eth2.",
+        "10.10.0.0/24 dev eth2"
+      ],
+      [
+        "FORWARD / filter",
+        "filter FORWARD checks the translated destination and may ACCEPT or DROP.",
+        "DROP stops the path here."
+      ],
+      [
+        "POSTROUTING",
+        "An applicable SNAT/MASQUERADE may modify the source; ordinary DNAT reply handling does not require an extra SNAT rule.",
+        "Then neighbor lookup and Ethernet egress."
+      ],
+      [
+        "Internal delivery",
+        "Frame traverses br-int and arrives at int1/int2.",
+        "Destination-only DNAT preserves client source; reverse DNAT is automatic."
+      ],
+      [
+        "Return path / conntrack",
+        "Server reply must pass through gw; conntrack reverses the original NAT mapping.",
+        "External peer sees the public IP/port it contacted."
+      ]
+    ]
+  },
+  "3.2": {
+    "title": "Exercise 3.2 - Two web servers behind one public IP (port translation)",
+    "markdown": "Scenario: only one public IP is available, but there are two internal web servers listening on port 80. Publish them on different public ports: `8080` goes to int1, `8081` goes to int2. The destination port is changed as well, which is the difference to Exercise 3.1.\n\n```\ngw iptables -t nat -A PREROUTING -d 111.111.0.1 -p tcp --dport 8080 -j DNAT --to-destination 10.10.0.2:80\ngw iptables -t nat -A PREROUTING -d 111.111.0.1 -p tcp --dport 8081 -j DNAT --to-destination 10.10.0.3:80\n```\n\nTest (one terminal per server, `nc` plays the web server):\n\n```\nint1 nc -l -p 80 -v -k\nint2 nc -l -p 80 -v -k\next1 bash -c 'echo \"GET / HTTP/1.0\" | nc -N -w 2 -v 111.111.0.1 8080'     # arrives at int1\next2 bash -c 'echo \"GET / HTTP/1.0\" | nc -N -w 2 -v 111.111.0.1 8081'     # arrives at int2\n```\n\nIf the containers have a real web server (for example `int1 python3 -m http.server 80`), you can use `ext1 curl http://111.111.0.1:8080/` instead of `nc`.\n\nCheck the counters to see which rule handled the traffic:\n\n```\ngw iptables -t nat -L PREROUTING -n -v --line-numbers\n```",
+    "category": "Port translation",
+    "flow": "ext1 → :8080 → int1:80; ext2 → :8081 → int2:80",
+    "kind": "dnat",
+    "note": "Two public ports publish two private servers on TCP/80; conntrack restores public port on replies.",
+    "steps": [
+      [
+        "Source sends",
+        "ext1/ext2 initiates a connection toward the published public IP and port.",
+        "Original destination is public."
+      ],
+      [
+        "External Ethernet / br-ext",
+        "Frame is delivered to gw eth1 over the external Layer-2 bridge.",
+        "Destination MAC = gateway WAN MAC."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "nat PREROUTING changes the destination IP and possibly TCP destination port.",
+        "Routing has not happened yet."
+      ],
+      [
+        "Routing decision",
+        "gw looks up the translated private destination and chooses eth2.",
+        "10.10.0.0/24 dev eth2"
+      ],
+      [
+        "FORWARD / filter",
+        "filter FORWARD checks the translated destination and may ACCEPT or DROP.",
+        "DROP stops the path here."
+      ],
+      [
+        "POSTROUTING",
+        "An applicable SNAT/MASQUERADE may modify the source; ordinary DNAT reply handling does not require an extra SNAT rule.",
+        "Then neighbor lookup and Ethernet egress."
+      ],
+      [
+        "Internal delivery",
+        "Frame traverses br-int and arrives at int1/int2.",
+        "Two public ports publish two private servers on TCP/80; conntrack restores public port on replies."
+      ],
+      [
+        "Return path / conntrack",
+        "Server reply must pass through gw; conntrack reverses the original NAT mapping.",
+        "External peer sees the public IP/port it contacted."
+      ]
+    ]
+  },
+  "3.3": {
+    "title": "Exercise 3.3 - Hairpin NAT: LAN users use the public address too",
+    "markdown": "Scenario: the web site is published as `111.111.0.1:8080` (rules from 3.2 in place). A LAN host (int2) also uses that public name to reach int1's web server, because DNS only knows the public address. This is a classic \"works from outside but not from inside\" problem.\n\nTry it first (int1 listener from 3.2 still running):\n\n```\nint2 bash -c 'echo \"hi\" | nc -N -w 2 -v 111.111.0.1 8080'     # fails / hangs\n```\n\nWhy it fails: the gateway rewrites the destination to `10.10.0.2` and forwards the packet, but the source is still `10.10.0.3`. int1 and int2 are on the same LAN, so int1 answers directly to int2 (`10.10.0.2 -> 10.10.0.3`), bypassing the gateway. int2 receives a reply from an address it never talked to, and drops it (it expected `111.111.0.1`). The gateway never sees the reply, so it cannot reverse the translation.\n\nFix: also translate the source of these hairpinned packets, so that the server replies to the gateway:\n\n```\ngw iptables -t nat -A POSTROUTING -s 10.10.0.0/24 -d 10.10.0.2 -o eth2 -p tcp --dport 80 -j MASQUERADE\nint2 bash -c 'echo \"hi\" | nc -N -w 2 -v 111.111.0.1 8080'     # now works\n```\n\nNow int1 reports that the connection comes from `10.10.0.1` (the gateway) instead of `10.10.0.3`. This is the price of hairpin NAT: the server loses the real client address for internal clients.",
+    "category": "Hairpin NAT",
+    "flow": "int2 → 111.111.0.1:8080 → int1:80",
+    "kind": "hairpin",
+    "note": "Without hairpin SNAT int1 replies directly to int2. MASQUERADE on eth2 forces return via gw.",
+    "steps": [
+      [
+        "LAN client starts",
+        "int2 10.10.0.3 contacts 111.111.0.1:8080.",
+        "Source and destination initially on LAN/public IP."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "Gateway rewrites destination 111.111.0.1:8080 → 10.10.0.2:80.",
+        "Now the destination is another LAN host."
+      ],
+      [
+        "Routing",
+        "Gateway selects eth2 to reach int1.",
+        "Same LAN-side interface as ingress."
+      ],
+      [
+        "Without hairpin SNAT",
+        "int1 replies directly to int2, bypassing gw; reply source is 10.10.0.2:80, not the expected public endpoint.",
+        "Connection fails."
+      ],
+      [
+        "POSTROUTING / MASQUERADE",
+        "Hairpin rule changes source 10.10.0.3 → 10.10.0.1 on the forwarded request.",
+        "int1 now replies to gw."
+      ],
+      [
+        "Reply via gateway",
+        "conntrack reverses both translations, so int2 sees a reply from 111.111.0.1:8080.",
+        "Connection succeeds; int1 sees gateway source IP."
+      ]
+    ]
+  },
+  "3.4": {
+    "title": "Exercise 3.4 - Locked-down gateway that only forwards published ports",
+    "markdown": "Scenario: put it all together as a production-style policy. Default DROP, LAN can go out (through MASQUERADE), return traffic is allowed, and from outside only the published services are reachable: TCP 8080 -> int1:80 for everybody, TCP 8081 -> int2:80 only from ext1.\n\n```\ngw iptables -F\ngw iptables -t nat -F\ngw iptables -P FORWARD DROP\n\ngw iptables -t nat -A PREROUTING -d 111.111.0.1 -p tcp --dport 8080 -j DNAT --to-destination 10.10.0.2:80\ngw iptables -t nat -A PREROUTING -d 111.111.0.1 -p tcp --dport 8081 -j DNAT --to-destination 10.10.0.3:80\ngw iptables -t nat -A POSTROUTING -s 10.10.0.0/24 -o eth1 -j MASQUERADE\n\ngw iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\ngw iptables -A FORWARD -i eth2 -j ACCEPT\ngw iptables -A FORWARD -d 10.10.0.2 -p tcp --dport 80 -m conntrack --ctstate DNAT -j ACCEPT\ngw iptables -A FORWARD -s 100.100.100.1 -d 10.10.0.3 -p tcp --dport 80 -m conntrack --ctstate DNAT -j ACCEPT\n```\n\nTest (servers from 3.2 running on int1 and int2):\n\n```\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 8080'     # ok (int1)\next2 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 8080'     # ok (int1)\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 8081'     # ok (int2, ext1 is allowed)\next2 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 8081'     # fails (dropped by FORWARD)\next1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 111.111.0.1 9999'     # fails (not published)\nint1 bash -c 'echo \"xxx\" | nc -N -w 2 -v 100.100.100.1 2000'   # ok if ext1 listens on 2000\ngw iptables -L FORWARD -n -v --line-numbers\n```\n\nThink about it: the DNAT rule for `8081` still rewrites the packets from ext2, but the FORWARD policy drops them afterwards. DNAT only changes addresses; allowing or blocking is always the job of the filter table.\n\nClean up when you are done: run the Part 5.0 reset.",
+    "category": "Port forwarding + firewall",
+    "flow": "ext1/ext2 → 8080/8081",
+    "kind": "dnat",
+    "note": "8080 accessible to both; 8081 only ext1; 9999 not published; default FORWARD DROP.",
+    "steps": [
+      [
+        "Source sends",
+        "ext1/ext2 initiates a connection toward the published public IP and port.",
+        "Original destination is public."
+      ],
+      [
+        "External Ethernet / br-ext",
+        "Frame is delivered to gw eth1 over the external Layer-2 bridge.",
+        "Destination MAC = gateway WAN MAC."
+      ],
+      [
+        "PREROUTING / DNAT",
+        "nat PREROUTING changes the destination IP and possibly TCP destination port.",
+        "Routing has not happened yet."
+      ],
+      [
+        "Routing decision",
+        "gw looks up the translated private destination and chooses eth2.",
+        "10.10.0.0/24 dev eth2"
+      ],
+      [
+        "FORWARD / filter",
+        "filter FORWARD checks the translated destination and may ACCEPT or DROP.",
+        "DROP stops the path here."
+      ],
+      [
+        "POSTROUTING",
+        "An applicable SNAT/MASQUERADE may modify the source; ordinary DNAT reply handling does not require an extra SNAT rule.",
+        "Then neighbor lookup and Ethernet egress."
+      ],
+      [
+        "Internal delivery",
+        "Frame traverses br-int and arrives at int1/int2.",
+        "8080 accessible to both; 8081 only ext1; 9999 not published; default FORWARD DROP."
+      ],
+      [
+        "Return path / conntrack",
+        "Server reply must pass through gw; conntrack reverses the original NAT mapping.",
+        "External peer sees the public IP/port it contacted."
+      ]
+    ]
+  }
+}
