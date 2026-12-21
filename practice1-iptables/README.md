@@ -188,13 +188,6 @@ gw sysctl net.ipv4.ip_forward
 int1 ping -c 1 100.100.100.1
 ```
 
-To see the translations the kernel is tracking, use one of these (the first needs the `conntrack` tool in the image; the second always works):
-
-```
-gw conntrack -L
-gw cat /proc/net/nf_conntrack
-```
-
 To see which connections an external host really received (including the source address it saw after NAT):
 
 ```
@@ -210,6 +203,8 @@ Slide: every server gets a public IP and a private IP. The gateway keeps a fixed
 | 111.111.0.11 | 10.10.0.2 (int1) |
 | 111.111.0.12 | 10.10.0.3 (int2) |
 
+`111.111.0.11` and `111.111.0.12` are deliberately not assigned as interface addresses in the topology YAML. Think of them as two additional public IPs routed to the gateway by an ISP; only the translated public identity appears on the wire. The current lab already provides that routing behavior because the external hosts use `111.111.0.1` (gw) as their default gateway, so a packet addressed to either `.11` or `.12` reaches `gw`.
+
 ### Exercise 1.1 - Publish int1 and int2 on their own public IPs
 
 Scenario: a company has two servers on the LAN. The ISP gave it two extra public addresses, one per server. Outside users must reach each server through "its" public IP on any port, and when a server connects out, the Internet must see that server's own public IP (not the gateway's).
@@ -217,7 +212,7 @@ Scenario: a company has two servers on the LAN. The ISP gave it two extra public
 Explanation of the rules:
 - Inbound: a packet to `111.111.0.11` gets its destination rewritten to `10.10.0.2` (DNAT, PREROUTING). Because no `-p`/`--dport` is given, the mapping applies to every protocol and port (TCP, UDP, ICMP ...), which is what "static 1:1 mapping" means.
 - Outbound: a packet from `10.10.0.2` leaving through the WAN interface gets its source rewritten to `111.111.0.11` (SNAT, POSTROUTING). `-o eth1` keeps LAN-to-LAN traffic untouched.
-- No IP needs to be added to the gateway for `.11` / `.12`: the external hosts send everything for these addresses to the gateway (their default route is via `111.111.0.1`), and DNAT rewrites it before routing.
+- No IP needs to be added to `gw eth1` for `.11` / `.12`: the external hosts send packets for those destinations to their default gateway (`111.111.0.1`), and PREROUTING DNAT rewrites the destination before `gw` makes a routing decision. In a real network, the upstream router/ISP must route these public addresses to the gateway instead.
 
 ```
 gw iptables -t nat -A PREROUTING  -d 111.111.0.11 -j DNAT --to-destination 10.10.0.2
@@ -314,10 +309,10 @@ int2 bash -c 'echo "from int2" | nc -N -w 2 -v 101.101.101.1 2000'
 int1 ping -c 1 100.100.100.1
 ```
 
-Both external hosts report the connection as coming from `111.111.0.1`. They have no idea that `10.10.0.2` / `10.10.0.3` exist. Look at the tracked connections to see the private address next to the translated one:
+Both external hosts report the connection as coming from `111.111.0.1`. They have no idea that `10.10.0.2` / `10.10.0.3` exist. Confirm that the MASQUERADE rule processed packets by checking its counters:
 
 ```
-gw conntrack -L -p tcp
+gw iptables -t nat -L POSTROUTING -n -v --line-numbers
 ```
 
 Verify that nobody outside can start a connection to a LAN host (there is no DNAT rule and `10.10.0.0/24` is not routable from outside):
@@ -338,14 +333,13 @@ int1 bash -c 'sleep 60 | nc -p 5000 100.100.100.1 2500'
 int2 bash -c 'sleep 60 | nc -p 5000 100.100.100.1 2500'
 ```
 
-While they are open, look at both sides:
+While they are open, look at the connections on the external host:
 
 ```
 ext1 ss -tn
-gw conntrack -L -p tcp
 ```
 
-Expected result: `ext1` sees both connections from `111.111.0.1`, but with two different source ports - the first keeps `5000`, the other one is remapped to another port. In the conntrack output each entry shows the original tuple (`src=10.10.0.x sport=5000`) and the reply tuple, which holds the translated port.
+Expected result: `ext1` sees both connections from `111.111.0.1`, but with two different source ports. Because both clients tried to use port 5000 for the same external destination, the first connection can keep `5000`, while the gateway must remap the second connection to another available source port.
 
 ### Exercise 2.3 - Limit the pool of external ports (and see port exhaustion)
 
@@ -496,7 +490,7 @@ Clean up when you are done: run the Part 5.0 reset.
 | Port forward | `iptables -t nat -A PREROUTING -d PUBLIC_IP -p tcp --dport PUB_PORT -j DNAT --to-destination PRIVATE_IP:PRIV_PORT` |
 | Allow only published traffic through FORWARD | `iptables -A FORWARD -d PRIVATE_IP -p tcp --dport PRIV_PORT -m conntrack --ctstate DNAT -j ACCEPT` |
 | Hairpin (LAN to public address) | `iptables -t nat -A POSTROUTING -s LAN_CIDR -d PRIVATE_IP -o LAN_IF -p tcp --dport PRIV_PORT -j MASQUERADE` |
-| Inspect | `iptables -t nat -L -n -v --line-numbers`, `conntrack -L` |
+| Inspect | `iptables -t nat -L -n -v --line-numbers` |
 
 
 
